@@ -28,6 +28,23 @@ Key behaviour:
 * The query side reads a published, immutable snapshot.  A batch withdrawal
   can never expose a half-withdrawn table.
 
+On top of the BGP model the drill also separates the control plane from the
+data plane:
+
+* ``selection`` is the currently selected egress ("当前选路"); ``fib`` is the
+  egress the device actually forwards with ("实际转发表").  The FIB is seeded
+  from the initial selection and only changes through an explicit install.
+* An install batch captures the selected egress (including a ``None`` target
+  meaning "withdraw") for the chosen diff prefixes at submit time and then
+  waits for a single receipt.  While waiting, advertisements and the clock
+  keep working normally; the FIB never changes before the receipt arrives.
+* A successful receipt applies *only* the captured targets of that batch,
+  atomically.  A failed receipt leaves the FIB untouched, so the operator can
+  re-submit against the freshest diff.  The pending-diff list is always
+  recomputed from the latest selection versus the actual FIB, which also
+  surfaces the changes needed to move back if selection switched back while a
+  batch was in flight.
+
 The module is intentionally dependency-free so it can be unit tested without
 Flask or Docker.
 """
@@ -144,6 +161,10 @@ class DrillEngine:
                     self._act_advertise(action)
                 elif atype == "advance":
                     self._act_advance(action)
+                elif atype == "install":
+                    self._act_install(action)
+                elif atype == "install_receipt":
+                    self._act_install_receipt(action)
                 else:
                     raise ActionError(
                         f"未知动作 {atype!r}", 400, "unknown_action"
@@ -185,11 +206,22 @@ class DrillEngine:
             for side in SIDES
         }
         self.selection: Dict[str, Optional[str]] = {prefix: None for prefix in self._prefix_order}
+        # Data-plane forwarding table ("实际转发表").  It starts equal to the
+        # initial selection ("开局先用初始选路装表") and afterwards only moves
+        # through an explicit install batch + successful receipt.
+        self.fib: Dict[str, Optional[str]] = {prefix: None for prefix in self._prefix_order}
+        # At most one batch may wait for a receipt at any time.
+        self.pending_install: Optional[Dict[str, Any]] = None
+        self.install_seq = 0
         self.metrics: Dict[str, Any] = {
             "recompute_batches": 0,
             "recomputed_prefixes": 0,
             "last_recomputed": [],
             "generation": {prefix: 0 for prefix in self._prefix_order},
+            "install_submitted": 0,
+            "install_success": 0,
+            "install_failed": 0,
+            "last_install_seq": None,
         }
         self.events: List[Dict[str, Any]] = []
         self.event_seq = 0
@@ -208,6 +240,8 @@ class DrillEngine:
                         "stale_since": None,
                     }
         self._recompute(self._prefix_order, "initial")
+        # Seed the FIB with the initial selection as the starting table.
+        self.fib = {prefix: self.selection[prefix] for prefix in self._prefix_order}
 
     # ------------------------------------------------------------------
     # Session actions
@@ -488,6 +522,153 @@ class DrillEngine:
         )
 
     # ------------------------------------------------------------------
+    # FIB install batches
+    # ------------------------------------------------------------------
+    def _act_install(self, action: Mapping[str, Any]) -> None:
+        """Submit one install batch and wait for its (single) receipt."""
+        if self.pending_install is not None:
+            raise ActionError(
+                "已有一批转发表更新在等待回执，请先给出本批成功/失败回执",
+                409,
+                "install_pending",
+            )
+        raw_prefixes = action.get("prefixes")
+        if not isinstance(raw_prefixes, list) or not raw_prefixes:
+            raise ActionError(
+                "prefixes 必须是非空数组，元素为存在差异的前缀",
+                400,
+                "bad_prefixes",
+            )
+        prefixes: List[str] = []
+        for item in raw_prefixes:
+            if not isinstance(item, str) or item not in self._prefix_set:
+                raise ActionError(f"未知前缀 {item!r}", 400, "bad_prefix")
+            if item not in prefixes:
+                prefixes.append(item)
+
+        targets: Dict[str, Optional[str]] = {}
+        skipped: List[str] = []
+        for prefix in prefixes:
+            desired = self.selection.get(prefix)
+            if desired == self.fib.get(prefix):
+                # Nothing to install for this one right now; skip instead of
+                # submitting a no-op batch item.
+                skipped.append(prefix)
+                continue
+            targets[prefix] = desired
+        if not targets:
+            raise ActionError(
+                "所选前缀的当前选路与实际转发表一致，没有可下发的差异",
+                409,
+                "no_diff",
+            )
+
+        self.install_seq += 1
+        batch_id = self.install_seq
+        batch = {
+            "id": batch_id,
+            "submitted_at": self.now,
+            # Capture the selected egress *at submit time*.  Later selection
+            # changes never mutate this batch; a success applies exactly this.
+            "targets": dict(targets),
+            "fib_before": dict(self.fib),
+            "prefixes": [prefix for prefix in self._prefix_order if prefix in targets],
+        }
+        self.pending_install = batch
+        self.metrics["install_submitted"] += 1
+        self.metrics["last_install_seq"] = batch_id
+        detail = "，".join(
+            f"{p}：{self.fib.get(p) or '不可达'} → {targets[p] or '不可达'}"
+            for p in batch["prefixes"]
+        )
+        message = f"第 {batch_id} 批转发表更新已下发（{len(targets)} 条），等待回执：{detail}"
+        if skipped:
+            message += f"；{len(skipped)} 条无差异已跳过"
+        self._append_event(
+            "install_submit",
+            message,
+            affected=list(batch["prefixes"]),
+            extra={"install_id": batch_id, "targets": dict(targets), "skipped": skipped},
+        )
+
+    def _act_install_receipt(self, action: Mapping[str, Any]) -> None:
+        """Resolve the in-flight install batch with a simulated receipt."""
+        batch = self.pending_install
+        if batch is None:
+            raise ActionError("当前没有等待回执的下发批次", 409, "no_pending_install")
+        success = action.get("success")
+        if not isinstance(success, bool):
+            raise ActionError("success 必须是布尔值（true=模拟成功，false=模拟失败）", 400, "bad_success")
+
+        batch_id = batch["id"]
+        targets = dict(batch["targets"])
+        prefixes = list(batch["prefixes"])
+        if success:
+            # One atomic replacement: only this batch's captured targets move.
+            self.fib.update(targets)
+            self.pending_install = None
+            self.metrics["install_success"] += 1
+            detail = "，".join(
+                f"{p} → {targets[p] or '不可达（撤销）'}" for p in prefixes
+            )
+            drift = [
+                prefix
+                for prefix in self._prefix_order
+                if self.selection.get(prefix) != self.fib.get(prefix)
+            ]
+            message = (
+                f"第 {batch_id} 批回执成功：本批 {len(prefixes)} 条已按提交时选定的出口装表（{detail}）；"
+                f"当前仍有 {len(drift)} 条差异待下发"
+            )
+            self._append_event(
+                "install_success",
+                message,
+                affected=prefixes,
+                extra={"install_id": batch_id, "applied": dict(targets), "diff_remaining": drift},
+            )
+        else:
+            # Failure changes nothing: the device keeps forwarding with the
+            # previous FIB.  The pending slot frees so a fresh diff can go.
+            self.pending_install = None
+            self.metrics["install_failed"] += 1
+            diff = [
+                prefix
+                for prefix in self._prefix_order
+                if self.selection.get(prefix) != self.fib.get(prefix)
+            ]
+            self._append_event(
+                "install_failed",
+                (
+                    f"第 {batch_id} 批回执失败：设备仍按原转发表转发，本批未生效；"
+                    f"可按最新差异（{len(diff)} 条）重新下发"
+                ),
+                affected=prefixes,
+                extra={
+                    "install_id": batch_id,
+                    "rejected_targets": dict(targets),
+                    "diff_remaining": diff,
+                },
+            )
+
+    def probe(self, prefix: str) -> Dict[str, Any]:
+        """Look up where the device would forward a probe for one prefix.
+
+        Read-only: it consults the actual FIB and never publishes a snapshot.
+        """
+        with self.lock:
+            if not isinstance(prefix, str) or prefix not in self._prefix_set:
+                raise ActionError(f"未知前缀 {prefix!r}", 400, "bad_prefix")
+            egress = self.fib.get(prefix)
+            return {
+                "prefix": prefix,
+                "egress": egress,
+                "reachable": egress is not None,
+                "selected": self.selection.get(prefix),
+                "fib": dict(self.fib),
+                "now": self.now,
+            }
+
+    # ------------------------------------------------------------------
     # Grace expiry
     # ------------------------------------------------------------------
     def _expire_grace(self, side: str) -> None:
@@ -705,6 +886,72 @@ class DrillEngine:
             view["stale_age"] = max(0, self.now - ad["stale_since"])
         return view
 
+    def _diff_view_locked(self) -> List[Dict[str, Any]]:
+        """Pending-diff list: latest selection versus the actual FIB.
+
+        The list always contains two kinds of rows:
+
+        * ordinary mismatches (selection != FIB), which may be selected for a
+          new batch;
+        * every prefix owned by the in-flight batch, even if selection has
+          already switched back to the current FIB egress: that batch is still
+          going to move the FIB when its receipt succeeds.  Those rows are
+          flagged ``in_flight`` so the UI can freeze their checkboxes.
+        """
+        inflight = self.pending_install["targets"] if self.pending_install else {}
+        view = []
+        seen = set()
+        for prefix in self._prefix_order:
+            selected = self.selection.get(prefix)
+            fib_egress = self.fib.get(prefix)
+            is_inflight = prefix in inflight
+            if selected == fib_egress and not is_inflight:
+                continue
+            view.append(
+                {
+                    "prefix": prefix,
+                    "selected": selected,
+                    "fib": fib_egress,
+                    "in_flight": is_inflight,
+                    # An in-flight row whose target already matches the live
+                    # selection carries no *remaining* action after the receipt.
+                    "action": (
+                        "in_flight"
+                        if is_inflight and selected == fib_egress
+                        else ("withdraw" if selected is None else "install")
+                    ),
+                }
+            )
+            seen.add(prefix)
+        return view
+
+    def _install_view_locked(self) -> Optional[Dict[str, Any]]:
+        batch = self.pending_install
+        if batch is None:
+            return None
+        # Drift = selection changed after the batch was submitted.  When the
+        # captured target already matches the live selection there is none.
+        items = []
+        for prefix in batch["prefixes"]:
+            target = batch["targets"][prefix]
+            current = self.selection.get(prefix)
+            items.append(
+                {
+                    "prefix": prefix,
+                    "target": target,
+                    "fib_before": batch["fib_before"].get(prefix),
+                    "current_selected": current,
+                    "drifted": current != target,
+                }
+            )
+        return {
+            "id": batch["id"],
+            "submitted_at": batch["submitted_at"],
+            "age": max(0, self.now - batch["submitted_at"]),
+            "items": items,
+            "drifted_prefixes": [item["prefix"] for item in items if item["drifted"]],
+        }
+
     def _publish(self) -> None:
         sides_view: Dict[str, Any] = {}
         for side in SIDES:
@@ -724,11 +971,17 @@ class DrillEngine:
 
         prefixes_view = []
         for prefix in self._prefix_order:
+            fib_egress = self.fib.get(prefix)
             prefixes_view.append(
                 {
                     "prefix": prefix,
                     "builtin": dict(self._config_map[prefix]),
                     "selected": self._selected_view(prefix),
+                    "fib": {
+                        "egress": fib_egress,
+                        "reachable": fib_egress is not None,
+                        "matches_selection": fib_egress == self.selection.get(prefix),
+                    },
                     "routes": {
                         "A": self._route_view("A", prefix),
                         "B": self._route_view("B", prefix),
@@ -744,12 +997,19 @@ class DrillEngine:
             "publish_seq": self.publish_seq,
             "sides": sides_view,
             "prefixes": prefixes_view,
+            "fib": dict(self.fib),
+            "diff": self._diff_view_locked(),
+            "install": self._install_view_locked(),
             "metrics": {
                 "recompute_batches": self.metrics["recompute_batches"],
                 "recomputed_prefixes": self.metrics["recomputed_prefixes"],
                 "last_recomputed": list(self.metrics["last_recomputed"]),
                 "last_reason": self.metrics.get("last_reason"),
                 "generation": dict(self.metrics["generation"]),
+                "install_submitted": self.metrics["install_submitted"],
+                "install_success": self.metrics["install_success"],
+                "install_failed": self.metrics["install_failed"],
+                "last_install_seq": self.metrics["last_install_seq"],
             },
             "events": [dict(event) for event in self.events[-EVENTS_IN_SNAPSHOT:]],
             "event_total": self.event_seq,

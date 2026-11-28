@@ -11,7 +11,8 @@
     <div>
       <h1>双上联边界路由器 · BGP 平滑重启演练</h1>
       <p class="sub">A 侧执行重启演练；B 侧通告随时可改。旧通告最多沿用
-        <span id="grace-len">30s</span>，宽限期从首次重启计时。</p>
+        <span id="grace-len">30s</span>，宽限期从首次重启计时。页面同时显示当前选路与设备实际转发表，
+        勾选差异前缀后整批下发、等回执再装表。</p>
     </div>
     <div class="clockbox" title="逻辑时钟，每次推进由按钮控制">
       <span class="clock-label">逻辑时钟</span>
@@ -91,6 +92,14 @@
         </div>
 
         <div class="op-card">
+          <h3>前缀试发</h3>
+          <p class="muted">按<b>实际转发表</b>查询出口；未装表的前缀显示不可达，不改动任何状态。</p>
+          <label>前缀 <select id="probe-prefix"></select></label>
+          <button id="btn-probe" type="button">试发查询</button>
+          <p id="probe-result" class="probe-result muted small">尚未试发</p>
+        </div>
+
+        <div class="op-card">
           <h3>脚本演示</h3>
           <p class="muted">自动按顺序执行，包含重启、重报、掉线与迟到消息。</p>
           <label>场景 <select id="preset-select"></select></label>
@@ -102,21 +111,60 @@
     </section>
 
     <section class="panel">
-      <h2>前缀选路</h2>
+      <h2>前缀选路与实际转发表</h2>
       <table class="prefix-table">
         <thead>
           <tr>
+            <th>下发勾选</th>
             <th>前缀</th>
             <th>内置优先级</th>
             <th>A 侧通告</th>
             <th>B 侧通告</th>
-            <th>选中出口</th>
+            <th>当前选路（控制面）</th>
+            <th>实际转发表（数据面）</th>
             <th>重选次数</th>
           </tr>
         </thead>
         <tbody id="prefix-body"></tbody>
       </table>
-      <p class="muted small">“旧通告”表示该出口正在沿用重启前的路由；同一前缀一旦收到正常通告即替换旧条目。</p>
+      <p class="muted small">“当前选路”随通告立即变化；“实际转发表”只在一批下发回执成功后更新。旧通告表示该出口正在沿用重启前的路由；同一前缀一旦收到正常通告即替换旧条目。</p>
+    </section>
+
+    <section class="panel">
+      <h2>转发表下发</h2>
+      <div class="install-head">
+        <p class="muted small" id="install-summary">待下发清单始终对照最新选路与实际转发表。</p>
+        <div class="install-actions">
+          <button id="btn-install" type="button" class="ok">下发勾选的差异（一批）</button>
+        </div>
+      </div>
+      <table class="install-table">
+        <thead>
+          <tr>
+            <th>勾选</th>
+            <th>前缀</th>
+            <th>实际转发表</th>
+            <th>当前选路</th>
+            <th>本批动作</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="install-body"></tbody>
+      </table>
+
+      <div id="install-pending" class="pending-card" hidden>
+        <header>
+          <h3>第 <span id="pending-id">—</span> 批等待回执</h3>
+          <span class="badge grace">下发于 T+<span id="pending-at">0</span>s</span>
+        </header>
+        <p class="muted small">等待期间通告/时钟照常操作；设备仍按原转发表转发，一次只等这一批回执。</p>
+        <ul id="pending-items" class="pending-items"></ul>
+        <p id="pending-drift" class="pending-drift small" hidden></p>
+        <div class="receipt-row">
+          <button id="btn-receipt-ok" type="button" class="ok">模拟成功回执</button>
+          <button id="btn-receipt-fail" type="button" class="danger">模拟失败回执</button>
+        </div>
+      </div>
     </section>
 
     <section class="panel">

@@ -1,8 +1,13 @@
 """End-to-end drill scenarios against a live HTTP server.
 
 Unlike test_engine.py these drive the same JSON API the browser uses, and
-verify the two acceptance flows (reconnect again / interleaved updates) plus
-the invariant that a published snapshot never shows a half-withdrawn table.
+verify the acceptance flows (reconnect again / interleaved updates / FIB
+install batches) plus the invariant that a published snapshot never shows a
+half-withdrawn table.
+
+Every expectation is derived from the live snapshot's built-in config, so the
+same script works both against its own temporary fixture server and against a
+server started with the engine's default prefixes (e.g. the Docker image).
 
 Run directly:  python tests/drill_scenarios.py [BASE_URL]
 (default BASE_URL is a temporary local server started in a thread)
@@ -29,6 +34,9 @@ PREFIXES = [
     ("100.64.0.0/24", {"A": 60, "B": 80}),
     ("172.20.0.0/16", {"B": 180}),
 ]
+
+SIDES = ("A", "B")
+TIE_ORDER = {"A": 0, "B": 1}
 
 
 class Client:
@@ -59,11 +67,103 @@ class Client:
         assert status == expect, f"{payload} -> {status} {body}"
         return body
 
+    def probe(self, prefix: str):
+        status, body = self._req("/api/probe", {"prefix": prefix})
+        assert status == 200, (status, body)
+        return body["probe"]
+
     def egress(self):
         return {
             p["prefix"]: (p["selected"]["egress"] if p["selected"]["reachable"] else None)
             for p in self.state()["prefixes"]
         }
+
+
+# --------------------------------------------------------------------- helpers
+def row_for(snap, prefix):
+    return next(row for row in snap["prefixes"] if row["prefix"] == prefix)
+
+
+def selected_of(snap, prefix):
+    view = row_for(snap, prefix)["selected"]
+    return view["egress"] if view["reachable"] else None
+
+
+def advertised_sides(snap, prefix):
+    return [side for side in SIDES if row_for(snap, prefix)["routes"][side] is not None]
+
+
+def a_only_prefixes(snap):
+    return [
+        row["prefix"] for row in snap["prefixes"]
+        if "A" in row["builtin"] and "B" not in row["builtin"]
+    ]
+
+
+def b_only_prefixes(snap):
+    return [
+        row["prefix"] for row in snap["prefixes"]
+        if "B" in row["builtin"] and "A" not in row["builtin"]
+    ]
+
+
+def both_prefixes(snap):
+    return [
+        row["prefix"] for row in snap["prefixes"]
+        if "A" in row["builtin"] and "B" in row["builtin"]
+    ]
+
+
+def pick_both_where_b_wins_after_restart(snap):
+    """A both-side prefix initially egressing A.  After A restarts its route is
+    stale, so B's still-fresh advertisement wins regardless of priority."""
+    for row in snap["prefixes"]:
+        prefix, builtin = row["prefix"], row["builtin"]
+        if "A" in builtin and "B" in builtin:
+            initial = row["selected"]["egress"] if row["selected"]["reachable"] else None
+            if initial == "A":
+                return prefix
+    raise AssertionError(
+        "fixture needs a both-side prefix that initially egresses A"
+    )
+
+
+def pick_a_only(snap):
+    prefixes = a_only_prefixes(snap)
+    assert prefixes, "fixture needs at least one A-only prefix"
+    return prefixes[0]
+
+
+def check_state(snap):
+    invariants(snap)
+    assert snap["sides"]["A"]["stale_count"] == sum(
+        1 for row in snap["prefixes"] if row["routes"]["A"] and not row["routes"]["A"]["fresh"]
+    )
+    # The top-level FIB and each row's fib view must agree, and the diff list
+    # must cover every selection/FIB mismatch (plus in-flight batch rows, which
+    # stay listed even if selection already switched back to the FIB egress).
+    mismatch_prefixes = set()
+    for row in snap["prefixes"]:
+        fib_egress = snap["fib"][row["prefix"]]
+        assert row["fib"]["egress"] == fib_egress
+        assert row["fib"]["reachable"] == (fib_egress is not None)
+        selected = row["selected"]["egress"] if row["selected"]["reachable"] else None
+        assert row["fib"]["matches_selection"] == (fib_egress == selected)
+        if fib_egress != selected:
+            mismatch_prefixes.add(row["prefix"])
+    diff_rows = {d["prefix"]: d for d in snap["diff"]}
+    assert mismatch_prefixes.issubset(diff_rows.keys())
+    for prefix, d in diff_rows.items():
+        selected = selected_of(snap, prefix)
+        if not d["in_flight"]:
+            assert selected != snap["fib"][prefix]
+    # An in-flight batch's prefixes must be flagged in the diff list, and no
+    # batch may target a prefix whose FIB already matches its captured target.
+    if snap["install"] is not None:
+        inflight = {d["prefix"] for d in snap["diff"] if d["in_flight"]}
+        assert inflight == {it["prefix"] for it in snap["install"]["items"]}
+        for item in snap["install"]["items"]:
+            assert item["target"] != snap["fib"][item["prefix"]]
 
 
 def invariants(snap):
@@ -82,28 +182,24 @@ def invariants(snap):
             (
                 0 if row["routes"][side]["fresh"] else 1,
                 -row["routes"][side]["priority"],
-                0 if side == "A" else 1,
+                TIE_ORDER[side],
                 side,
             )
-            for side in ("A", "B")
+            for side in SIDES
             if row["routes"][side] is not None
         ]
         candidates.sort()
         assert candidates[0][3] == chosen, row
 
 
-def check_state(snap):
-    invariants(snap)
-    assert snap["sides"]["A"]["stale_count"] == sum(
-        1 for row in snap["prefixes"] if row["routes"]["A"] and not row["routes"]["A"]["fresh"]
-    )
-
-
+# ------------------------------------------------------------------- scenarios
 def scenario_reconnect_again(c: Client):
     c.act(type="reset")
-    a = c.state()["sides"]["A"]
-    assert a["state"] == "UP"
+    snap = c.state()
+    assert snap["sides"]["A"]["state"] == "UP"
     base = c.egress()
+    a_advertised = [row["prefix"] for row in snap["prefixes"] if "A" in row["builtin"]]
+    target = pick_both_where_b_wins_after_restart(snap)
 
     c.act(type="restart", side="A")
     check_state(c.state())
@@ -115,19 +211,18 @@ def scenario_reconnect_again(c: Client):
         if after_restart[prefix] != value:
             # Only reachable-on-both prefixes may move, and only to B.
             assert after_restart[prefix] == "B", (prefix, value, after_restart[prefix])
-            snap = c.state()
-            row = next(r for r in snap["prefixes"] if r["prefix"] == prefix)
+            row = row_for(c.state(), prefix)
             assert row["routes"]["B"] is not None and row["routes"]["B"]["fresh"]
 
     c.act(type="reconnect", side="A")
     first_session = c.state()["sides"]["A"]["session_id"]
-    c.act(type="readvertise", side="A", prefix="203.0.113.0/24")
+    c.act(type="readvertise", side="A", prefix=target)
     c.act(type="advance", seconds=10)
 
-    # Reconnect again *without* an intermediate drop: just another message
-    # from the new session replaces the stale entry again.
-    c.act(type="readvertise", side="A", prefix="203.0.113.0/24", priority=210)
-    assert c.egress()["203.0.113.0/24"] == "A"
+    # Reconnect again *without* an intermediate drop: another message from the
+    # new session replaces the stale entry, and at high priority wins for A.
+    c.act(type="readvertise", side="A", prefix=target, priority=900)
+    assert c.egress()[target] == "A"
 
     # Simulate a second drop + third reconnect: the second session's
     # advertisements must be re-reported by the third session.
@@ -135,77 +230,92 @@ def scenario_reconnect_again(c: Client):
     snap = c.state()
     check_state(snap)
     assert snap["sides"]["A"]["session_up"] is False
-    # Every prefix A ever advertised is stale again (172.20.0.0/16 is B-only).
-    assert snap["sides"]["A"]["stale_count"] == 5
-    assert snap["sides"]["A"]["grace_deadline"] == 30
+    # Every prefix A ever advertised is stale again.
+    assert snap["sides"]["A"]["stale_count"] == len(a_advertised)
+    assert snap["sides"]["A"]["grace_deadline"] == snap["grace_seconds"]
 
     body = c.act(expect=409, type="readvertise", side="A",
-                 prefix="203.0.113.0/24", session_id=first_session)
+                 prefix=target, session_id=first_session)
     assert body["code"] == "stale_session"
     check_state(c.state())
 
     c.act(type="reconnect", side="A")
     third = c.state()["sides"]["A"]["session_id"]
     assert third != first_session
-    c.act(type="readvertise", side="A", prefix="203.0.113.0/24", priority=210)
-    assert c.egress()["203.0.113.0/24"] == "A"
+    c.act(type="readvertise", side="A", prefix=target, priority=900)
+    assert c.egress()[target] == "A"
     c.act(type="complete", side="A")
 
     snap = c.state()
     check_state(snap)
     assert snap["sides"]["A"]["state"] == "UP"
-    # 192.0.2.0/24 and 10.10.9.0/24 were A-only and not re-reported.
-    assert c.egress()["192.0.2.0/24"] is None
-    assert c.egress()["10.10.9.0/24"] is None
-    # B-only prefix is untouched, and B's 198.51.100.0/24 still wins.
-    assert c.egress()["172.20.0.0/16"] == "B"
-    assert c.egress()["198.51.100.0/24"] == "B"
-    # 100.64.0.0/24 had A 60 / B 80 -> B now wins.
-    assert c.egress()["100.64.0.0/24"] == "B"
+    # A-only prefixes that were not re-reported are now unreachable...
+    for prefix in a_only_prefixes(snap):
+        assert c.egress()[prefix] is None, prefix
+    # ...a both-side prefix instead keeps its best live route.  Derive the
+    # winner from the actual routes still in the snapshot (freshness first,
+    # then priority, tie -> A), not from the built-in priorities.
+    for prefix in both_prefixes(snap):
+        row = row_for(snap, prefix)
+        candidates = [
+            (0 if row["routes"][side]["fresh"] else 1,
+             -row["routes"][side]["priority"], TIE_ORDER[side], side)
+            for side in advertised_sides(snap, prefix)
+        ]
+        expected = sorted(candidates)[0][3] if candidates else None
+        assert c.egress()[prefix] == expected, prefix
+    # B-only prefixes are untouched.
+    for prefix in b_only_prefixes(snap):
+        assert c.egress()[prefix] == "B", prefix
     return snap
 
 
 def scenario_interleaved(c: Client):
     """B-side updates interleaved with A's grace period and re-reports."""
     c.act(type="reset")
+    snap = c.state()
+    target = pick_both_where_b_wins_after_restart(snap)
+    a_only = pick_a_only(snap)
+    a_advertised = [row["prefix"] for row in snap["prefixes"] if "A" in row["builtin"]]
+
     c.act(type="restart", side="A")
-    c.act(type="advertise", side="B", prefix="203.0.113.0/24", priority=500)
-    assert c.egress()["203.0.113.0/24"] == "B"
+    c.act(type="advertise", side="B", prefix=target, priority=500)
+    assert c.egress()[target] == "B"
     check_state(c.state())
 
     c.act(type="reconnect", side="A")
     c.act(type="advance", seconds=12)
-    c.act(type="advertise", side="B", prefix="192.0.2.0/24", priority=140)
-    # A's stale route is 120 and B's normal advertisement is 140: the normal
-    # advertisement wins even while A is still in grace.
-    assert c.egress()["192.0.2.0/24"] == "B"
+    # A fresh B advertisement beats A's retained route even mid-grace.
+    c.act(type="advertise", side="B", prefix=a_only, priority=140)
+    assert c.egress()[a_only] == "B"
 
-    c.act(type="readvertise", side="A", prefix="203.0.113.0/24", priority=600)
-    assert c.egress()["203.0.113.0/24"] == "A"
+    # A fresh, higher-priority re-report takes the prefix back.
+    c.act(type="readvertise", side="A", prefix=target, priority=600)
+    assert c.egress()[target] == "A"
 
     # A second B change while A is still in grace: still effective.
     c.act(type="advance", seconds=10)
-    c.act(type="advertise", side="B", prefix="10.10.9.0/24", priority=500)
+    c.act(type="advertise", side="B", prefix=a_only, priority=500)
     snap = c.state()
     check_state(snap)
-    assert c.egress()["10.10.9.0/24"] == "B"
+    assert c.egress()[a_only] == "B"
 
-    # Expire grace: A's remaining stale routes are withdrawn in a batch; the
-    # B-side advertisements must survive.  A's session is online, so the side
+    # Expire grace: A's remaining stale routes are withdrawn in one batch; the
+    # B-side advertisements survive.  A's session is online, so the side
     # becomes normal ("UP") with only the re-reported prefix left.
     c.act(type="advance", seconds=8)
     snap = c.state()
     check_state(snap)
     assert snap["sides"]["A"]["state"] == "UP"
     assert snap["sides"]["A"]["session_up"] is True
-    assert c.egress()["10.10.9.0/24"] == "B"
-    assert c.egress()["172.20.0.0/16"] == "B"
-    # A re-reported 203.0.113.0/24 before expiry, so it stays on A.
-    assert c.egress()["203.0.113.0/24"] == "A"
+    assert c.egress()[a_only] == "B"
+    for prefix in b_only_prefixes(snap):
+        assert c.egress()[prefix] == "B"
+    assert c.egress()[target] == "A"
     expiry = [e for e in snap["events"] if e["type"] == "grace_expired"][-1]
-    # A advertised 5 of the 6 prefixes; only 203.0.113.0/24 was re-reported, so
-    # the batch withdrawal covers the other 4.
-    assert expiry["withdrawn"] == 4
+    # A advertised N prefixes; only `target` was re-reported, so the batch
+    # withdrawal covers the other N-1.
+    assert expiry["withdrawn"] == len(a_advertised) - 1
     return snap
 
 
@@ -218,6 +328,19 @@ def scenario_snapshot_is_atomic(c: Client):
     rules permit -- never a partial mixture for one batch.
     """
     c.act(type="reset")
+    snap0 = c.state()
+    allowed_by_prefix = {}
+    for row in snap0["prefixes"]:
+        prefix, builtin = row["prefix"], row["builtin"]
+        if "A" not in builtin:
+            allowed = {"B"}  # B-only
+        elif "B" not in builtin:
+            allowed = {"A", None}  # A-only: stale A or withdrawn
+        else:
+            # Both sides advertise it; either may win and it may be withdrawn.
+            allowed = {"A", "B", None}
+        allowed_by_prefix[prefix] = allowed
+
     stop = threading.Event()
     errors = []
     observations = []
@@ -244,12 +367,13 @@ def scenario_snapshot_is_atomic(c: Client):
 
     t = threading.Thread(target=poll, daemon=True)
     t.start()
+    target = pick_both_where_b_wins_after_restart(snap0)
     try:
-        for i in range(8):
+        for _ in range(8):
             c.act(type="restart", side="A")
             c.act(type="advance", seconds=3)
             c.act(type="reconnect", side="A")
-            c.act(type="readvertise", side="A", prefix="203.0.113.0/24")
+            c.act(type="readvertise", side="A", prefix=target)
             c.act(type="complete", side="A")
             c.act(type="advance", seconds=60)  # clear any leftover state
     finally:
@@ -259,26 +383,124 @@ def scenario_snapshot_is_atomic(c: Client):
         raise errors[0]
     final_egress = c.egress()
     assert len(observations) > 5, f"only {len(observations)} polls observed"
-    allowed_by_prefix = {
-        # B 200 vs A 100: B always wins.
-        "198.51.100.0/24": {"B"},
-        # B-only: never affected by an A restart.
-        "172.20.0.0/16": {"B"},
-        # A-only: reachable through A while the (stale) route exists, or
-        # unreachable after a batch withdrawal -- never routed to B.
-        "192.0.2.0/24": {"A", None},
-        "10.10.9.0/24": {"A", None},
-        # A 60 vs B 80: depends on whether A's route is still there.
-        "100.64.0.0/24": {"A", "B", None},
-        # A 200 vs B 100, with the normal-over-stale rule either may win.
-        "203.0.113.0/24": {"A", "B", None},
-    }
     for state, egress in observations:
         for prefix, value in egress.items():
             assert value in allowed_by_prefix[prefix], (prefix, value, state)
-    assert final_egress["192.0.2.0/24"] is None
-    assert final_egress["10.10.9.0/24"] is None
+    # A-only prefixes end unreachable after the batch withdrawals.
+    for prefix in a_only_prefixes(snap0):
+        assert final_egress[prefix] is None, prefix
     return len(observations)
+
+
+def scenario_install_failure_and_retry(c: Client):
+    """A failed install leaves the old FIB; the latest diff can be retried."""
+    c.act(type="reset")
+    initial = c.state()["fib"]
+    assert c.state()["diff"] == []
+    target = pick_both_where_b_wins_after_restart(c.state())
+
+    # Restart A: selection moves on reachable-on-both prefixes, FIB does not.
+    c.act(type="restart", side="A")
+    snap = c.state()
+    assert snap["fib"] == initial
+    diffs = {d["prefix"]: d for d in snap["diff"]}
+    assert diffs[target]["fib"] == "A" and diffs[target]["selected"] == "B"
+
+    # Probe follows the FIB (still A), not the current selection (B).
+    probe = c.probe(target)
+    assert probe["egress"] == "A" and probe["selected"] == "B"
+
+    # Submit, then fail the receipt: nothing moves and the diff is retriable.
+    c.act(type="install", prefixes=[target])
+    other = next(p for p in diffs if p != target) if len(diffs) > 1 else target
+    if other != target:
+        body = c.act(expect=409, type="install", prefixes=[other])
+        assert body["code"] == "install_pending"
+    c.act(type="install_receipt", success=False)
+    snap = c.state()
+    assert snap["fib"] == initial
+    assert snap["install"] is None
+    assert target in {d["prefix"] for d in snap["diff"]}
+    assert c.probe(target)["egress"] == "A"
+
+    # Retry with a success: the FIB finally moves, only for this prefix.
+    c.act(type="install", prefixes=[target])
+    c.act(type="install_receipt", success=True)
+    snap = c.state()
+    assert snap["fib"][target] == "B"
+    for prefix, egress in initial.items():
+        if prefix != target:
+            assert snap["fib"][prefix] == egress
+    assert c.probe(target)["egress"] == "B"
+    return snap
+
+
+def scenario_install_drift_during_wait(c: Client):
+    """Selection changes while waiting; success applies the captured target and
+    the restore change shows up again in the pending-diff list."""
+    c.act(type="reset")
+    target = pick_both_where_b_wins_after_restart(c.state())
+
+    c.act(type="restart", side="A")
+    # Submit a batch moving the target A -> B (captured target B).
+    c.act(type="install", prefixes=[target])
+
+    # While waiting: reconnect A and re-advertise at higher priority, so the
+    # live selection switches back to A.  Clock advances work too.
+    c.act(type="reconnect", side="A")
+    c.act(type="advance", seconds=10)
+    c.act(type="readvertise", side="A", prefix=target, priority=300)
+    snap = c.state()
+    assert selected_of(snap, target) == "A"
+    assert snap["fib"][target] == "A"  # data plane never moved
+    pending = snap["install"]
+    assert pending["drifted_prefixes"] == [target]
+    item = pending["items"][0]
+    assert item["target"] == "B" and item["current_selected"] == "A"
+
+    # Success still installs the captured target B.
+    snap = c.act(type="install_receipt", success=True)["state"]
+    assert snap["fib"][target] == "B"
+    # The restore change (B -> A) is now the freshest diff.
+    restore = next(d for d in snap["diff"] if d["prefix"] == target)
+    assert restore["fib"] == "B" and restore["selected"] == "A"
+    assert restore["in_flight"] is False
+
+    # One more batch restores A; then FIB and selection agree again.
+    c.act(type="install", prefixes=[target])
+    snap = c.act(type="install_receipt", success=True)["state"]
+    assert snap["fib"][target] == "A"
+    assert all(d["prefix"] != target for d in snap["diff"])
+    return snap
+
+
+def scenario_install_withdraw_unreachable(c: Client):
+    """A selected 'unreachable' target installs a FIB withdrawal."""
+    c.act(type="reset")
+    a_only = pick_a_only(c.state())
+    a_only_set = set(a_only_prefixes(c.state()))
+    assert a_only_set, "fixture needs A-only prefixes for the withdrawal flow"
+
+    c.act(type="restart", side="A")
+    c.act(type="advance", seconds=c.state()["grace_seconds"])  # grace expiry
+    snap = c.state()
+    assert snap["sides"]["A"]["state"] == "DOWN"
+    # A-only prefixes are now unreachable in selection but still in the FIB.
+    for prefix in a_only_set:
+        item = next(d for d in snap["diff"] if d["prefix"] == prefix)
+        assert item["selected"] is None and item["fib"] == "A"
+        assert item["action"] == "withdraw"
+    assert c.probe(a_only)["reachable"] is True  # FIB still has A
+
+    chosen = sorted(a_only_set)[:2] if len(a_only_set) >= 2 else sorted(a_only_set)
+    c.act(type="install", prefixes=chosen)
+    snap = c.act(type="install_receipt", success=True)["state"]
+    for prefix in chosen:
+        assert snap["fib"][prefix] is None
+    probe = c.probe(chosen[0])
+    assert probe["reachable"] is False and probe["egress"] is None
+    assert all(d["prefix"] not in chosen for d in snap["diff"])
+    return snap
 
 
 def main(base=None):
@@ -302,6 +524,15 @@ def main(base=None):
         print("== scenario: atomic snapshots ==")
         n = scenario_snapshot_is_atomic(c)
         print(f"   OK ({n} distinct publish_seq observed during poll)")
+        print("== scenario: FIB install failure + retry ==")
+        scenario_install_failure_and_retry(c)
+        print("   OK")
+        print("== scenario: selection drift while waiting for receipt ==")
+        scenario_install_drift_during_wait(c)
+        print("   OK")
+        print("== scenario: FIB withdrawal for unreachable prefix ==")
+        scenario_install_withdraw_unreachable(c)
+        print("   OK")
         print("ALL DRILL SCENARIOS PASSED")
         return 0
     finally:

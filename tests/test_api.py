@@ -108,3 +108,88 @@ def test_reset_endpoint(client):
 
 def test_healthz(client):
     assert client.get("/healthz").get_json() == {"ok": True}
+
+
+# ------------------------------------------------------------- FIB install ---
+P1 = "203.0.113.0/24"
+P3 = "192.0.2.0/24"
+
+
+def test_state_includes_fib_diff_and_install_view(client):
+    snap = client.get("/api/state").get_json()
+    assert snap["fib"] == {"203.0.113.0/24": "A", "198.51.100.0/24": "B", "192.0.2.0/24": "A"}
+    assert snap["diff"] == []
+    assert snap["install"] is None
+    row = next(r for r in snap["prefixes"] if r["prefix"] == P1)
+    assert row["fib"] == {"egress": "A", "reachable": True, "matches_selection": True}
+    assert snap["metrics"]["install_submitted"] == 0
+
+
+def test_install_receipt_full_flow_over_http(client):
+    act(client, type="restart", side="A")
+    snap = client.get("/api/state").get_json()
+    diffs = {d["prefix"]: d for d in snap["diff"]}
+    assert diffs[P1]["fib"] == "A" and diffs[P1]["selected"] == "B"
+
+    r = act(client, type="install", prefixes=[P1])
+    assert r.status_code == 200
+    pending = r.get_json()["state"]["install"]
+    assert pending["id"] == 1 and pending["items"][0]["target"] == "B"
+
+    # A second batch conflicts.
+    conflict = act(client, type="install", prefixes=[P3])
+    assert conflict.status_code == 409
+    assert conflict.get_json()["code"] == "install_pending"
+
+    # Waiting does not move the FIB; a failed receipt keeps it and frees slot.
+    r = act(client, type="install_receipt", success=False)
+    state = r.get_json()["state"]
+    assert state["fib"][P1] == "A"
+    assert state["install"] is None
+    assert state["metrics"]["install_failed"] == 1
+
+    # Retry, then succeed.
+    act(client, type="install", prefixes=[P1])
+    r = act(client, type="install_receipt", success=True)
+    state = r.get_json()["state"]
+    assert state["fib"][P1] == "B"
+    assert state["metrics"]["install_success"] == 1
+    assert all(d["prefix"] != P1 for d in state["diff"])
+
+
+def test_install_receipt_requires_boolean_success(client):
+    act(client, type="restart", side="A")
+    act(client, type="install", prefixes=[P1])
+    r = act(client, type="install_receipt", success="true")
+    assert r.status_code == 400
+    assert r.get_json()["code"] == "bad_success"
+    # Batch is still pending.
+    assert client.get("/api/state").get_json()["install"] is not None
+
+
+def test_probe_endpoint_uses_actual_fib(client):
+    act(client, type="restart", side="A")
+    # FIB still points at A before any install.
+    r = client.post("/api/probe", json={"prefix": P1})
+    assert r.status_code == 200
+    body = r.get_json()["probe"]
+    assert body["egress"] == "A" and body["reachable"] is True
+    assert body["selected"] == "B"
+
+    act(client, type="install", prefixes=[P1])
+    act(client, type="install_receipt", success=True)
+    body = client.post("/api/probe", json={"prefix": P1}).get_json()["probe"]
+    assert body["egress"] == "B"
+
+    # Bad input.
+    assert client.post("/api/probe", json={}).status_code == 400
+    bad = client.post("/api/probe", json={"prefix": "8.8.8.0/24"})
+    assert bad.status_code == 400 and bad.get_json()["code"] == "bad_prefix"
+
+
+def test_reset_clears_install_state(client):
+    act(client, type="restart", side="A")
+    act(client, type="install", prefixes=[P1])
+    r = client.post("/api/reset").get_json()["state"]
+    assert r["install"] is None and r["diff"] == []
+    assert r["fib"][P1] == r["prefixes"][0]["selected"]["egress"]

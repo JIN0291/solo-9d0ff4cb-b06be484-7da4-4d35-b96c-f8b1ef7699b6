@@ -1,8 +1,9 @@
 # 双上联边界路由器 · BGP 平滑重启演练
 
-一个 Flask 演练页：内置 6 条 IPv4 前缀和两侧（A/B）上联优先级，页面实时显示每条
-前缀选中的出口或“不可达”。可以模拟 A 侧邻居重启、重连、逐条重报、报齐，宽限期内
-再次掉线、迟到消息，也可以随时改 B 侧通告或推进逻辑时钟。
+一个 Flask 演练页：内置 6 条 IPv4 前缀和两侧（A/B）上联优先级。页面把**当前选路**
+（控制面）与**实际转发表（FIB，数据面）**分开显示：选路随通告立即变化，而设备实际
+转发只在显式“下发 + 回执成功”后才更新。可以模拟 A 侧邻居重启、重连、逐条重报、报齐，
+宽限期内再次掉线、迟到消息，也可以随时改 B 侧通告、推进逻辑时钟，并对前缀发起试发查询。
 
 ## 启动
 
@@ -17,7 +18,7 @@ docker compose up --build
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 python -m pytest -q                     # 单元 + 接口测试
-python tests/drill_scenarios.py         # 端到端演练场景（自起临时服务）
+python tests/drill_scenarios.py         # 端到端演练场景（自起临时服务，也可传 BASE_URL）
 flask --app app run --port 8000
 ```
 
@@ -25,6 +26,8 @@ Docker Compose 用单 worker（状态在内存里，必须所有请求共享同�
 线程数 4 足够页面轮询；`GRACE_SECONDS` 默认 30。
 
 ## 模型与规则
+
+### 选路（控制面）
 
 - **选路**：同一前缀在两侧通告中选优先级最高者；优先级相同取 A。优先比较
   “是否正常通告”：**同前缀正常通告优先于旧通告**，旧通告只在没有正常通告可用时
@@ -39,6 +42,24 @@ Docker Compose 用单 worker（状态在内存里，必须所有请求共享同�
 - **报齐 / 到期**：整批撤下该侧仍未重报的旧路由，并按一个批次只重选受影响的前缀；
   到期时若会话在线则回到正常、离线则记为 DOWN。
 - **B 侧**：通告/撤销随时生效，也在同一批重选范围内。
+
+### 转发表下发（数据面）
+
+- **初始装表**：开局先用初始选路装好实际转发表，因此初始时选路与 FIB 完全一致、
+  待下发清单为空。
+- **待下发清单（diff）**：始终对照**最新选路**与**实际转发表**实时计算；只有两者
+  不一致的前缀可勾选。清单里在途批次的前缀会标记“等待回执”并锁定勾选。
+- **一批一回执**：勾选差异前缀后整批下发，下发瞬间**快照本批各前缀提交时选定的
+  出口**（选路为“不可达”时目标为撤销）。同一时刻只允许一批等待回执；等待期间可以
+  照常改通告、推进时钟，FIB 在此期间绝不变化。
+- **模拟成功**：只让**本批提交时选定的出口和撤销项**一次性原子生效，等待期间新出现
+  的差异不会搭车；成功后未处理的差异仍留在清单里。
+- **模拟失败**：设备仍按原转发表转发，本批一条都不生效；失败释放等待槽，可按**最新
+  差异**重新下发。
+- **等待期选路切回**：若等待期间选路已切回原出口，本批成功后仍按提交时目标装表，
+  恢复当前选路所需的改动会重新出现在待下发清单（页面同时给出漂移提示）。
+- **试发**：对任意外置前缀做只读查询，按**实际转发表**返回出口或“不可达”，不发布
+  快照、不改动任何状态。
 - **一致性**：所有修改在一把锁内完成，先算完整批次再整体替换已发布快照；
   查询只读快照，看不到撤到一半的表。每次成功动作和每次被拒绝的动作都会发布新快照。
 
@@ -46,21 +67,27 @@ Docker Compose 用单 worker（状态在内存里，必须所有请求共享同�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 当前快照（`no-store`） |
+| GET | `/api/state` | 当前快照（`no-store`），含 `fib`、`diff`、`install` |
 | GET | `/api/config` | 宽限期、内置前缀/优先级 |
 | POST | `/api/action` | `{"type": ...}`，见下 |
-| POST | `/api/reset` | 重置 |
+| POST | `/api/probe` | `{"prefix": ...}`，按实际 FIB 只读试发 |
+| POST | `/api/reset` | 重置（FIB 重新按初始选路装表、清空在途批次） |
 | GET | `/healthz` | 健康检查 |
 
 动作类型：`restart` / `reconnect` / `drop`（`side`）、`readvertise`
 （`side`、`prefix`、可选 `priority`、可选 `session_id`）、`complete`、
 `advertise`（`side`、`prefix`、可选 `priority`；不带 `priority` 即撤销）、
-`advance`（`seconds`）、`reset`。被业务规则拒绝返回 409 + `code`，并附带当前快照。
+`advance`（`seconds`）、`install`（`prefixes`：非空差异前缀数组）、
+`install_receipt`（`success`：布尔）、`reset`。被业务规则拒绝返回 409 + `code`，
+并附带当前快照；典型码：`install_pending`（已有批次在等回执）、`no_diff`
+（所选前缀已无差异）、`no_pending_install`（没有可回执的批次）、`bad_success`。
 
 ## 文件
 
-- `engine.py`：状态机与选路（无 Flask 依赖，便于单测）
+- `engine.py`：状态机、选路与 FIB 下发模型（无 Flask 依赖，便于单测）
 - `app.py`：Flask 页面/API
 - `templates/index.html`、`static/app.js`、`static/style.css`：演练页
-- `tests/test_engine.py`、`tests/test_api.py`：pytest
-- `tests/drill_scenarios.py`：端到端场景（重连再掉线、交错更新、快照原子性）
+- `tests/test_engine.py`、`tests/test_install.py`、`tests/test_api.py`：pytest
+- `tests/drill_scenarios.py`：端到端场景（重连再掉线、交错更新、快照原子性、
+  下发失败重试、等待期选路漂移、不可达撤销）；预期全部从实时快照的内置配置推导，
+  因此同一脚本既可打临时夹具服务，也可打 Docker 里的默认配置服务

@@ -68,6 +68,21 @@ def create_app(engine: DrillEngine | None = None) -> Flask:
             return jsonify({"error": err.message, "code": err.code}), err.status
         return jsonify({"ok": True, "state": snapshot})
 
+    @app.post("/api/probe")
+    def probe():
+        """Read-only data-plane lookup against the actual FIB."""
+        payload = request.get_json(silent=True)
+        if payload is None or not isinstance(payload.get("prefix"), str):
+            return (
+                jsonify({"error": "请求体必须包含 prefix 字符串", "code": "bad_request"}),
+                400,
+            )
+        try:
+            result = engine.probe(payload["prefix"])
+        except ActionError as err:
+            return jsonify({"error": err.message, "code": err.code}), err.status
+        return jsonify({"ok": True, "probe": result})
+
     @app.get("/healthz")
     def healthz():
         return jsonify({"ok": True})

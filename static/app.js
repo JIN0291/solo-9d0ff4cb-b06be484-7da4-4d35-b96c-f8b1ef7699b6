@@ -69,6 +69,22 @@ const PRESETS = [
       { label: "A 报齐", action: { type: "complete", side: "A" } },
     ],
   },
+  {
+    id: "install",
+    name: "选路与转发表分离：下发、失败重试、等待期切回",
+    hint: "选路先变、FIB 不变；下发后等回执，失败可重试，等待期选路切回会提示恢复改动",
+    steps: [
+      { label: "重启 A（203.0.113.0/24 选路 A→B，FIB 仍是 A）", action: { type: "restart", side: "A" } },
+      { label: "下发 203.0.113.0/24 的差异（进入等待回执）", action: { type: "install", prefixes: ["203.0.113.0/24"] } },
+      { label: "模拟失败回执（FIB 不变，可重新下发）", action: { type: "install_receipt", success: false } },
+      { label: "重新下发同一差异", action: { type: "install", prefixes: ["203.0.113.0/24"] } },
+      { label: "A 重连并以 300 重报（等待期选路切回 A）", action: { type: "reconnect", side: "A" } },
+      { label: "A 重报 203.0.113.0/24 优先级 300", action: { type: "readvertise", side: "A", prefix: "203.0.113.0/24", priority: 300 } },
+      { label: "模拟成功回执（仍按提交时目标 B 装表）", action: { type: "install_receipt", success: true } },
+      { label: "再下发恢复改动 B→A", action: { type: "install", prefixes: ["203.0.113.0/24"] } },
+      { label: "模拟成功回执（FIB 恢复 A）", action: { type: "install_receipt", success: true } },
+    ],
+  },
 ];
 
 const state = {
@@ -78,6 +94,9 @@ const state = {
   timeline: [],
   timelineKeys: new Set(),
   preset: null,
+  // Diff prefixes the operator has ticked.  The page polls every 5s and
+  // re-renders, so the selection lives here rather than in the DOM nodes.
+  checkedDiff: new Set(),
 };
 
 function fmtTime(seconds) {
@@ -134,6 +153,8 @@ function describeAction(action) {
     case "advertise": return `${action.side} 侧更新 ${action.prefix}`;
     case "advance": return `时钟推进 ${action.seconds}s`;
     case "reset": return "重置演练";
+    case "install": return `下发 ${action.prefixes.length} 条差异`;
+    case "install_receipt": return action.success ? "模拟成功回执" : "模拟失败回执";
     default: return action.type;
   }
 }
@@ -167,7 +188,12 @@ function setBusy(busy) {
     if (b.id === "btn-reset") return;
     b.disabled = busy;
   });
-  if (!busy && state.snapshot) renderSides(state.snapshot);
+  if (!busy && state.snapshot) {
+    // Full re-render re-applies every state-driven rule the blanket enable
+    // above would clobber (pending batch locks, in-flight checkboxes, ...).
+    // Nothing is lost: ticked diffs live in state.checkedDiff, not in the DOM.
+    render(state.snapshot);
+  }
 }
 
 /* ------------------------------------------------------------------ render */
@@ -180,6 +206,7 @@ function render(snap) {
 
   renderSides(snap);
   renderPrefixes(snap);
+  renderInstall(snap);
   renderYard(snap);
   renderEvents(snap);
   renderMetrics(snap);
@@ -260,27 +287,45 @@ function toggleDisabled(el, disabled) {
 function renderPrefixes(snap) {
   const tbody = $("#prefix-body");
   const rows = [];
+  const pendingPrefixes = new Set(
+    snap.install ? snap.install.items.map((it) => it.prefix) : []
+  );
   for (const row of snap.prefixes) {
     const sel = row.selected;
+    const fib = row.fib;
     const a = row.routes.A;
     const b = row.routes.B;
     const tr = document.createElement("tr");
     tr.dataset.egress = sel.egress || "none";
+    tr.classList.toggle("row-diff", !fib.matches_selection);
+    tr.classList.toggle("row-inflight", pendingPrefixes.has(row.prefix));
 
-    const egressCell = document.createElement("td");
-    if (sel.egress) {
-      const e = document.createElement("span");
-      e.className = `egress ${sel.egress.toLowerCase()} ${sel.via_stale ? "stale" : ""}`;
-      e.textContent = `出口 ${sel.egress}`;
-      egressCell.appendChild(e);
-      if (sel.via_stale) egressCell.appendChild(badge("旧通告", "stale"));
-      if (sel.tie_break) egressCell.appendChild(badge("并列取 A", "tie"));
+    // Checkbox column: only diff prefixes can be selected; in-flight ones are
+    // locked until their receipt resolves.  Checked state is held in
+    // state.checkedDiff so the 5s poll/re-render does not clear the selection.
+    const checkCell = document.createElement("td");
+    if (!fib.matches_selection) {
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "diff-check";
+      cb.value = row.prefix;
+      cb.dataset.prefix = row.prefix;
+      if (pendingPrefixes.has(row.prefix)) {
+        cb.checked = true;
+        cb.disabled = true;
+        cb.title = "已在等待回执的批次中";
+      } else {
+        cb.checked = state.checkedDiff.has(row.prefix);
+        cb.onchange = () => {
+          if (cb.checked) state.checkedDiff.add(row.prefix);
+          else state.checkedDiff.delete(row.prefix);
+        };
+      }
+      checkCell.appendChild(cb);
     } else {
-      const e = document.createElement("span");
-      e.className = "egress none";
-      e.textContent = "不可达";
-      egressCell.appendChild(e);
+      checkCell.innerHTML = `<span class="muted">—</span>`;
     }
+    tr.appendChild(checkCell);
     tr.appendChild(cell(row.prefix));
 
     const builtin = document.createElement("td");
@@ -291,7 +336,8 @@ function renderPrefixes(snap) {
 
     tr.appendChild(routeCell(a, "A"));
     tr.appendChild(routeCell(b, "B"));
-    tr.appendChild(egressCell);
+    tr.appendChild(egressCell(sel));
+    tr.appendChild(fibCell(fib, sel));
 
     const gen = document.createElement("td");
     gen.className = "num";
@@ -301,6 +347,169 @@ function renderPrefixes(snap) {
     rows.push(tr);
   }
   tbody.replaceChildren(...rows);
+}
+
+function egressCell(sel) {
+  const td = document.createElement("td");
+  if (sel.egress) {
+    const e = document.createElement("span");
+    e.className = `egress ${sel.egress.toLowerCase()} ${sel.via_stale ? "stale" : ""}`;
+    e.textContent = `出口 ${sel.egress}`;
+    td.appendChild(e);
+    if (sel.via_stale) td.appendChild(badge("旧通告", "stale"));
+    if (sel.tie_break) td.appendChild(badge("并列取 A", "tie"));
+  } else {
+    const e = document.createElement("span");
+    e.className = "egress none";
+    e.textContent = "不可达";
+    td.appendChild(e);
+  }
+  return td;
+}
+
+function fibCell(fib, sel) {
+  const td = document.createElement("td");
+  if (fib.reachable) {
+    const e = document.createElement("span");
+    e.className = `egress ${fib.egress.toLowerCase()}`;
+    e.textContent = `出口 ${fib.egress}`;
+    td.appendChild(e);
+  } else {
+    const e = document.createElement("span");
+    e.className = "egress none";
+    e.textContent = "不可达";
+    td.appendChild(e);
+  }
+  if (!fib.matches_selection) {
+    const want = sel.egress ? `出口 ${sel.egress}` : "不可达";
+    td.appendChild(badge(`与选路不一致（期望 ${want}）`, "warn"));
+  }
+  return td;
+}
+
+function egressText(egress) {
+  return egress ? `出口 ${egress}` : "不可达（撤销）";
+}
+
+function renderInstall(snap) {
+  const tbody = $("#install-body");
+  const rows = [];
+  const pending = snap.install;
+  const inflight = new Set(pending ? pending.items.map((it) => it.prefix) : []);
+  // Drop remembered ticks whose prefix is no longer part of the diff.
+  const liveDiff = new Set(snap.diff.map((d) => d.prefix));
+  for (const prefix of Array.from(state.checkedDiff)) {
+    if (!liveDiff.has(prefix) || inflight.has(prefix)) state.checkedDiff.delete(prefix);
+  }
+
+  if (!snap.diff.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "muted";
+    td.textContent = "当前选路与实际转发表完全一致，没有待下发差异。";
+    tr.appendChild(td);
+    rows.push(tr);
+  }
+  for (const item of snap.diff) {
+    const tr = document.createElement("tr");
+    tr.classList.toggle("row-inflight", item.in_flight);
+
+    const checkCell = document.createElement("td");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "install-check";
+    cb.value = item.prefix;
+    cb.dataset.prefix = item.prefix;
+    if (item.in_flight) {
+      cb.checked = true;
+      cb.disabled = true;
+    } else {
+      cb.checked = state.checkedDiff.has(item.prefix);
+      cb.onchange = () => {
+        if (cb.checked) state.checkedDiff.add(item.prefix);
+        else state.checkedDiff.delete(item.prefix);
+      };
+    }
+    checkCell.appendChild(cb);
+    tr.appendChild(checkCell);
+
+    tr.appendChild(cell(item.prefix));
+    tr.appendChild(cell(egressText(item.fib)));
+    tr.appendChild(cell(egressText(item.selected)));
+    const actionCell = cell(
+      item.action === "withdraw"
+        ? "撤销转发表项"
+        : item.action === "in_flight"
+          ? "本批处理中（选路已切回现出口）"
+          : `改走出口 ${item.selected}`
+    );
+    tr.appendChild(actionCell);
+
+    const status = document.createElement("td");
+    if (item.in_flight) {
+      status.appendChild(badge("等待回执", "grace"));
+    } else {
+      status.appendChild(badge("待下发", "neutral"));
+    }
+    tr.appendChild(status);
+    rows.push(tr);
+  }
+  tbody.replaceChildren(...rows);
+
+  // Summary line + submit button state.
+  const summary = $("#install-summary");
+  const pendingCount = snap.diff.filter((d) => d.in_flight).length;
+  if (pending) {
+    summary.textContent =
+      `第 ${pending.id} 批（${pending.items.length} 条）等待回执，期间可照常改通告、推进时钟；` +
+      `另有 ${snap.diff.length - pendingCount} 条最新差异需等本批回执后再下发。`;
+  } else if (snap.diff.length) {
+    summary.textContent = `共 ${snap.diff.length} 条前缀的当前选路与实际转发表不一致，勾选后整批下发。`;
+  } else {
+    summary.textContent = "待下发清单始终对照最新选路与实际转发表；当前无差异。";
+  }
+  $("#btn-install").disabled = pending !== null;
+
+  renderPending(pending, snap);
+}
+
+function renderPending(pending, snap) {
+  const box = $("#install-pending");
+  if (!pending) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("#pending-id").textContent = pending.id;
+  $("#pending-at").textContent = pending.submitted_at;
+
+  const list = $("#pending-items");
+  list.replaceChildren(
+    ...pending.items.map((it) => {
+      const li = document.createElement("li");
+      li.classList.toggle("drifted", it.drifted);
+      li.innerHTML =
+        `<span class="pending-prefix">${escapeHtml(it.prefix)}</span>` +
+        `<span>提交时目标：<b>${egressText(it.target)}</b></span>` +
+        `<span class="muted">原转发表：${egressText(it.fib_before)}</span>` +
+        (it.drifted
+          ? `<span class="drift-note">等待期间选路已变为：${egressText(it.current_selected)}</span>`
+          : "");
+      return li;
+    })
+  );
+
+  const driftBox = $("#pending-drift");
+  if (pending.drifted_prefixes.length) {
+    driftBox.hidden = false;
+    driftBox.textContent =
+      `注意：${pending.drifted_prefixes.join("、")} 在等待期间选路发生变化；` +
+      "本批成功后仍按提交时目标装表，恢复最新选路所需改动会继续出现在待下发清单里。";
+  } else {
+    driftBox.hidden = true;
+    driftBox.textContent = "";
+  }
 }
 
 function cell(text) {
@@ -390,12 +599,13 @@ const EVENT_LABELS = {
   drop: "再次掉线", readvertise: "重报", eor: "报齐", withdraw: "撤销",
   advertise: "通告", advance: "推进时钟", grace_expired: "宽限到期",
   stale_ignored: "丢弃迟到消息", noop: "无操作",
+  install_submit: "下发批次", install_success: "下发成功", install_failed: "下发失败",
 };
 function eventLabel(type) { return EVENT_LABELS[type] || type; }
 function eventKind(type) {
-  if (["restart", "drop", "grace_expired"].includes(type)) return "danger";
-  if (["reconnect", "readvertise", "eor"].includes(type)) return "info";
-  if (type === "stale_ignored") return "warn";
+  if (["restart", "drop", "grace_expired", "install_failed"].includes(type)) return "danger";
+  if (["reconnect", "readvertise", "eor", "install_success"].includes(type)) return "info";
+  if (type === "stale_ignored" || type === "install_submit") return "warn";
   return "neutral";
 }
 
@@ -505,10 +715,45 @@ function bindStaticActions() {
     sendAction({ type: "advance", seconds });
   });
 
+  bind("#btn-install", () => {
+    const prefixes = Array.from(state.checkedDiff);
+    if (!prefixes.length) {
+      setFlash("请先勾选至少一条存在差异的前缀", "warn");
+      return;
+    }
+    state.checkedDiff.clear();
+    sendAction({ type: "install", prefixes });
+  });
+
+  bind("#btn-receipt-ok", () => sendAction({ type: "install_receipt", success: true }));
+  bind("#btn-receipt-fail", () => sendAction({ type: "install_receipt", success: false }));
+
+  bind("#btn-probe", async () => {
+    const prefix = $("#probe-prefix").value;
+    try {
+      const body = await api("/api/probe", {
+        method: "POST",
+        body: JSON.stringify({ prefix }),
+      });
+      const p = body.probe;
+      const result = $("#probe-result");
+      if (p.reachable) {
+        result.className = "probe-result small ok-text";
+        result.textContent = `${p.prefix} 按实际转发表 → 出口 ${p.egress}`;
+      } else {
+        result.className = "probe-result small danger-text";
+        result.textContent = `${p.prefix} 按实际转发表 → 不可达（转发表无此条目）`;
+      }
+    } catch (err) {
+      setFlash(`试发失败：${err.message}`, "error");
+    }
+  });
+
   bind("#btn-reset", async () => {
     if (!confirm("重置为初始状态？当前演练记录会清空。")) return;
     state.timeline = [];
     state.timelineKeys = new Set();
+    state.checkedDiff.clear();
     state.lastSeq = null;
     const body = await api("/api/reset", { method: "POST" });
     applySnapshot(body.state);
@@ -563,6 +808,7 @@ function bindPresets() {
     await api("/api/reset", { method: "POST" });
     state.timeline = [];
     state.timelineKeys = new Set();
+    state.checkedDiff.clear();
     state.lastSeq = null;
     let i = 0;
     const tick = async () => {
@@ -597,6 +843,7 @@ async function boot() {
     const prefixes = cfg.prefixes.map((p) => p.prefix);
     fillSelect($("#readv-prefix"), prefixes);
     fillSelect($("#adv-prefix"), prefixes);
+    fillSelect($("#probe-prefix"), prefixes);
     $("#grace-len").textContent = `${cfg.grace_seconds}s`;
   }
   await refresh();
